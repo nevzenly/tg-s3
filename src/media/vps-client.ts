@@ -23,6 +23,37 @@ export interface MediaJobResponse {
 
 const VPS_MAX_RETRIES = 2;
 
+/**
+ * A failed call to the VPS processor. The message carries the processor's own error text (or the
+ * network reason and elapsed time) so it can be surfaced in the S3 error body instead of a bare 500.
+ * It is ASCII-only and short because it also goes into the x-amz-error-message header.
+ */
+export class VpsUpstreamError extends Error {
+  /** HTTP status the processor answered with; 0 when no response arrived. */
+  readonly upstreamStatus: number;
+  constructor(op: string, upstreamStatus: number, detail: string, elapsedMs: number) {
+    const clean = detail.replace(/<[^>]*>/g, ' ').replace(/[^\x20-\x7e]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+    const where = upstreamStatus ? `HTTP ${upstreamStatus}` : 'no response';
+    super(`VPS ${op} failed (${where} after ${elapsedMs}ms): ${clean || 'empty body'}`);
+    this.name = 'VpsUpstreamError';
+    this.upstreamStatus = upstreamStatus;
+  }
+}
+
+/** Read a processor error body: JSON {error} from the processor, or raw text from a proxy in front of it. */
+async function upstreamDetail(res: Response): Promise<string> {
+  const text = await res.text().catch(() => '');
+  try {
+    const parsed = JSON.parse(text) as { error?: unknown };
+    if (parsed && typeof parsed.error === 'string') return parsed.error;
+  } catch { /* not JSON: proxy or platform error page */ }
+  const location = res.headers.get('location');
+  if (res.status >= 300 && res.status < 400 && location) {
+    return `processor URL redirected to ${location}; set VPS_URL to the final URL (a streamed body cannot follow redirects)`;
+  }
+  return text;
+}
+
 export class VpsClient {
   private baseUrl: string;
   private secret: string;
@@ -157,16 +188,35 @@ export class VpsClient {
     if (options?.sseS3KeyBase64) headers['X-SSE-S3-Key'] = options.sseS3KeyBase64;
     if (options?.contentMd5) headers['X-Content-MD5'] = options.contentMd5;
 
-    const res = await fetch(`${this.baseUrl}/api/proxy/put-full`, {
-      method: 'POST',
-      headers,
-      body,
-      signal: AbortSignal.timeout(VPS_LONG_TIMEOUT),
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`VPS proxy put-full failed (${res.status}): ${text}`);
+    // FixedLengthStream makes the runtime send a real Content-Length instead of chunked
+    // encoding (some reverse proxies in front of the processor reject or buffer chunked bodies),
+    // and errors if the client's body is shorter or longer than declared.
+    const FLS = (globalThis as { FixedLengthStream?: new (len: number) => TransformStream<Uint8Array, Uint8Array> }).FixedLengthStream;
+    const sized = FLS ? body.pipeThrough(new FLS(contentLength)) : body;
+
+    const started = Date.now();
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}/api/proxy/put-full`, {
+        method: 'POST',
+        headers,
+        body: sized,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(VPS_LONG_TIMEOUT),
+        // Required by the fetch spec (Node/undici) for stream bodies; workerd streams without it.
+        duplex: 'half',
+      } as RequestInit);
+    } catch (e) {
+      const err = new VpsUpstreamError('put-full', 0, e instanceof Error ? `${e.name}: ${e.message}` : String(e), Date.now() - started);
+      console.error(err.message);
+      throw err;
     }
+    if (!res.ok) {
+      const err = new VpsUpstreamError('put-full', res.status, await upstreamDetail(res), Date.now() - started);
+      console.error(err.message);
+      throw err;
+    }
+    console.log(`VPS put-full ok: ${contentLength} bytes in ${Date.now() - started}ms`);
     return res;
   }
 
@@ -206,8 +256,9 @@ export class VpsClient {
         signal: AbortSignal.timeout(VPS_LONG_TIMEOUT),
       });
       if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`VPS proxy put failed (${res.status}): ${text}`);
+        const err = new VpsUpstreamError('put', res.status, await upstreamDetail(res), 0);
+        console.error(err.message);
+        throw err;
       }
       return res;
     });
@@ -229,13 +280,18 @@ export class VpsClient {
       if (options?.sseKeyBase64) body.sse_key = options.sseKeyBase64;
       if (options?.sseS3KeyBase64) body.sse_s3_key = options.sseS3KeyBase64;
 
+      const started = Date.now();
       const res = await fetch(`${this.baseUrl}/api/proxy/consolidate`, {
         method: 'POST',
         headers: this.headers(),
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(VPS_LONG_TIMEOUT),
       });
-      if (!res.ok) throw new Error(`VPS consolidate failed: ${res.status}`);
+      if (!res.ok) {
+        const err = new VpsUpstreamError('consolidate', res.status, await upstreamDetail(res), Date.now() - started);
+        console.error(err.message);
+        throw err;
+      }
       return res;
     });
   }

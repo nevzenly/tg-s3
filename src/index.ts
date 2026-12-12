@@ -4,6 +4,7 @@ import { verifyBearer } from './auth/bearer';
 import { verifySignature, type CredentialResolver } from './auth/sigv4';
 import { generatePresignedUrl } from './auth/presigned';
 import { errorResponse } from './xml/builder';
+import { VpsUpstreamError } from './media/vps-client';
 import { timingSafeEqual, deriveWebhookSecret } from './utils/crypto';
 import { S3_MAX_PRESIGN_EXPIRES } from './constants';
 
@@ -220,7 +221,13 @@ export default {
       return addCorsHeaders(response);
     } catch (e) {
       console.error('Unhandled error:', e instanceof Error ? e.message : e);
-      const errRes = errorResponse(500, 'InternalError', 'An internal error occurred.');
+      // VPS processor failures carry a sanitized, secret-free reason: surface it so large-file
+      // failures are diagnosable from the S3 error body alone.
+      const errRes = e instanceof VpsUpstreamError
+        ? (e.upstreamStatus === 400 && /incomplete|receiving request body/i.test(e.message)
+          ? errorResponse(400, 'IncompleteBody', e.message)
+          : errorResponse(502, 'InternalError', e.message))
+        : errorResponse(500, 'InternalError', 'An internal error occurred.');
       if (request.method === 'HEAD') {
         return addCorsHeaders(new Response(null, { status: errRes.status, headers: errRes.headers }));
       }

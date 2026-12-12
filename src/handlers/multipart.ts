@@ -303,8 +303,10 @@ export async function handleCompleteMultipartUpload(s3: S3Request, env: Env, ctx
         bucket.tg_topic_id,
       );
     } catch (e) {
-      ctx.waitUntil(cleanupParts(sortedParts, env));
-      await store.deleteMultipartUpload(uploadId);
+      // Keep the upload and its parts: SDKs retry CompleteMultipartUpload on 5xx, and deleting
+      // here turned every retry into NoSuchUpload. AbortMultipartUpload or the stale-upload
+      // cron (cleanStaleMultiparts) removes abandoned uploads.
+      console.error(`CompleteMultipartUpload ${uploadId}: Telegram upload failed, upload kept for retry:`, e instanceof Error ? e.message : e);
       throw e;
     }
   } else {
@@ -319,8 +321,8 @@ export async function handleCompleteMultipartUpload(s3: S3Request, env: Env, ctx
       // S3 multipart ETag: computed from part ETags, not content hash
       etag = await computeMultipartEtag(sortedParts.map(p => p.etag));
     } catch (e) {
-      ctx.waitUntil(cleanupParts(sortedParts, env));
-      await store.deleteMultipartUpload(uploadId);
+      // Keep the upload and its parts so a retried Complete can succeed (see above).
+      console.error(`CompleteMultipartUpload ${uploadId}: VPS consolidate failed, upload kept for retry:`, e instanceof Error ? e.message : e);
       throw e;
     }
   }
